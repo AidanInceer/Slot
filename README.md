@@ -2,8 +2,8 @@
 
 Open and arrange your programs with a hotkey and one letter. Made for ultrawide monitors.
 
-Press **Shift + \**, then a layout's letter, and that layout's programs open in their places. Anything already open
-is just moved. **Win + \** goes round your layouts, arranging only what is open.
+Press **Shift + \\**, then a layout's letter, and that layout's programs open in their places. Anything already open
+is just moved. **Win + \\** goes round your layouts, arranging only what is open.
 
 - **Layouts are yours.** Choose the sections, which programs go in each, and which one sits in front.
 - **For each program:** open it, place it only if it is open, or minimise it. Everything else can be minimised or
@@ -26,16 +26,16 @@ The first layouts are examples, set up for Chrome, Spotify, Claude and Discord. 
 
 | Shortcut | Action |
 | --- | --- |
-| Shift + \, then Z, X or C | Open and arrange that layout |
-| Win + \ | Next layout, opening nothing |
-| Win + Shift + \ | Command terminal: programs, sections, order and settings |
+| Shift + \\, then Z, X or C | Open and arrange that layout |
+| Win + \\ | Next layout, opening nothing |
+| Win + Shift + \\ | Command terminal: programs, sections, order and settings |
 | Ctrl + Alt + Shift + Left / Right | Move the current window one section over |
 
 The first three can be changed in the command terminal, under General.
 
-Shift + \ still types its usual character (| on UK and US keyboards). It appears as soon as you press any other key,
+Shift + \\ still types its usual character (| on UK and US keyboards). It appears as soon as you press any other key,
 or after a short pause. If z, x or c comes straight after it, that opens a layout instead. While a program running
-as administrator has the keyboard, Shift + \ only types.
+as administrator has the keyboard, Shift + \\ only types.
 
 You can also use a script, Raycast or a Stream Deck:
 
