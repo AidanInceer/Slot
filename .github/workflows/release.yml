@@ -1,0 +1,27 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - run: cargo test --locked --release --test end_to_end -- --ignored
+      - run: cargo build --locked --release
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = 'target/release/LayoutSwitcher.exe'
+          "$((Get-FileHash $exe).Hash.ToLower())  LayoutSwitcher.exe" | Set-Content LayoutSwitcher.exe.sha256
+          gh release create $env:GITHUB_REF_NAME $exe LayoutSwitcher.exe.sha256 --generate-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
