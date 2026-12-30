@@ -1,10 +1,11 @@
-//! Layout Switcher: open and arrange your programs with a hotkey and one letter.
+//! Slot: open and arrange your programs with a hotkey and one letter.
 //!
-//! `zones`, `hotkey`, `config`, `scene`, `view` and `raster` are plain Rust and tested on any
+//! `zones`, `hotkey`, `kinds`, `config`, `scene`, `view` and `raster` are plain Rust and tested on any
 //! platform. Everything else talks to Windows.
 
 pub mod config;
 pub mod hotkey;
+pub mod kinds;
 pub mod raster;
 pub mod scene;
 pub mod view;
@@ -28,5 +29,7 @@ mod pill;
 mod settings_window;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod updater;
 #[cfg(windows)]
 mod win;

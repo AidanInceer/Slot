@@ -19,8 +19,17 @@ use crate::win::wide;
 
 /// Whether Windows is set to dark mode for apps.
 pub fn is_dark() -> bool {
+    !uses_light("AppsUseLightTheme")
+}
+
+/// Whether the taskbar is dark, which is a separate setting.
+pub fn is_taskbar_dark() -> bool {
+    !uses_light("SystemUsesLightTheme")
+}
+
+fn uses_light(setting: &str) -> bool {
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let name = wide("AppsUseLightTheme");
+    let name = wide(setting);
     let (mut light, mut bytes) = (1u32, 4u32);
     // SAFETY: `bytes` matches the u32, and both strings are null-terminated.
     unsafe {
@@ -34,7 +43,7 @@ pub fn is_dark() -> bool {
             &mut bytes,
         );
     }
-    light == 0
+    light != 0
 }
 
 /// 0xRRGGBB to the order GDI wants.

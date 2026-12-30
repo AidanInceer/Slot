@@ -2,11 +2,11 @@
 
 #[cfg(windows)]
 fn main() {
-    std::process::exit(layout_switcher::app::run());
+    std::process::exit(slot::app::run());
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Layout Switcher only runs on Windows.");
+    eprintln!("Slot only runs on Windows.");
     std::process::exit(1);
 }

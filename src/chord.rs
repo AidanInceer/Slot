@@ -3,8 +3,9 @@
 //! Shift+\ also types a character, so after it is pressed the next key decides. A layout's
 //! letter opens that layout. Anything else, or a pause, types the character after all.
 //!
-//! Watching the next key needs a keyboard hook. It exists only for that moment, never while
-//! the program is idle, and nothing it sees is kept.
+//! Watching the next key needs a keyboard hook. It normally exists only for that moment. If
+//! another program already holds the shortcut, a hook stays in place instead, because a hook
+//! sees keys first. Either way it only compares keys with the shortcut and keeps nothing.
 
 use std::cell::RefCell;
 use std::ptr::null_mut;
@@ -23,9 +24,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::hotkey::Hotkey;
+use crate::pill;
 
-/// How long to wait for the letter.
-const WAIT_MS: u32 = 800;
+/// How long to wait before showing the pill as a reminder of the letters. Quick typing,
+/// of the letter or of ordinary text, never sees it.
+const REMIND_MS: u32 = 300;
+/// How much longer to wait for the letter after that.
+const WAIT_MS: u32 = 1200;
 /// Marks key presses sent from here, so the hook does not react to its own.
 const OURS: usize = 0x4C53_4348;
 
@@ -36,12 +41,70 @@ struct Waiting {
     /// Posted with the layout's position when its letter is pressed.
     message: u32,
     letters: Vec<char>,
+    reminded: bool,
     /// What the shortcut would have typed.
     text: Vec<u16>,
 }
 
 thread_local! {
+    static GUARD: RefCell<Option<Guard>> = const { RefCell::new(None) };
     static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+}
+
+struct Guard {
+    hook: HHOOK,
+    hwnd: HWND,
+    message: u32,
+    hotkey: Hotkey,
+}
+
+/// Watches for the shortcut itself, ahead of whichever program has claimed it.
+/// Posts `message` when it is pressed.
+pub fn guard(hwnd: HWND, message: u32, hotkey: Hotkey) -> bool {
+    stop_guarding();
+    // SAFETY: the hook procedure lives as long as the program, and `stop_guarding` removes it.
+    let hook = unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_guarded_key), GetModuleHandleW(std::ptr::null()), 0)
+    };
+    if hook.is_null() {
+        return false;
+    }
+    GUARD.set(Some(Guard { hook, hwnd, message, hotkey }));
+    true
+}
+
+pub fn stop_guarding() {
+    if let Some(guard) = GUARD.take() {
+        // SAFETY: the hook belongs to this guard.
+        unsafe { UnhookWindowsHookEx(guard.hook) };
+    }
+}
+
+unsafe extern "system" fn on_guarded_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        // SAFETY: Windows passes a valid KBDLLHOOKSTRUCT with this code.
+        let press = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let idle = WAITING.with_borrow(Option::is_none);
+        let target = GUARD.with_borrow(|guard| {
+            let guard = guard.as_ref()?;
+            let wanted = &guard.hotkey;
+            let pressed = Hotkey {
+                win: is_down(VK_LWIN) || is_down(VK_RWIN),
+                ctrl: is_down(VK_CONTROL),
+                alt: is_down(VK_MENU),
+                shift: is_down(VK_SHIFT),
+                key: u8::try_from(press.vkCode).unwrap_or(0),
+            };
+            (idle && press.dwExtraInfo != OURS && pressed == *wanted).then_some((guard.hwnd, guard.message))
+        });
+        if let Some((hwnd, message)) = target {
+            // SAFETY: this program's own window.
+            unsafe { PostMessageW(hwnd, message, 0, 0) };
+            return 1;
+        }
+    }
+    // SAFETY: passes the event on unchanged; the first argument is ignored.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
 /// Starts waiting for a letter. Returns false if Windows would not allow it.
@@ -54,15 +117,27 @@ pub fn begin(hwnd: HWND, timer: usize, message: u32, hotkey: &Hotkey, letters: V
         return false;
     }
     let text = typed_by(hotkey);
-    WAITING.set(Some(Waiting { hook, hwnd, timer, message, letters, text }));
+    WAITING.set(Some(Waiting { hook, hwnd, timer, message, letters, reminded: false, text }));
     // SAFETY: this program's own window.
-    unsafe { SetTimer(hwnd, timer, WAIT_MS, None) };
+    unsafe { SetTimer(hwnd, timer, REMIND_MS, None) };
     true
 }
 
-/// No letter came in time.
+/// The timer passed to `begin` went off.
 pub fn timed_out() {
-    finish(true);
+    let first = WAITING.with_borrow_mut(|waiting| {
+        let waiting = waiting.as_mut().filter(|waiting| !waiting.reminded)?;
+        waiting.reminded = true;
+        Some((waiting.hwnd, waiting.timer))
+    });
+    match first {
+        Some((hwnd, timer)) => {
+            // SAFETY: this program's own window.
+            unsafe { SetTimer(hwnd, timer, WAIT_MS, None) };
+            pill::flash();
+        }
+        None => finish(true),
+    }
 }
 
 /// Stops waiting, typing the shortcut's own character if asked to.
@@ -74,6 +149,9 @@ fn finish(type_it: bool) {
         KillTimer(waiting.hwnd, waiting.timer);
     }
     if type_it {
+        if waiting.reminded {
+            pill::end_flash();
+        }
         send(&characters(&waiting.text));
     }
 }

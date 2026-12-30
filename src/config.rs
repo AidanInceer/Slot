@@ -1,5 +1,6 @@
 //! Settings, kept as readable JSON.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::hotkey::Hotkey;
+use crate::kinds::Kind;
 use crate::zones;
 
 pub const MAX_GAP: i32 = 100;
@@ -30,6 +32,8 @@ pub struct Config {
     pub monitor: Option<String>,
     /// Pixels between windows.
     pub gap: i32,
+    /// Installs new releases without asking.
+    pub auto_update: bool,
     pub layouts: Vec<Layout>,
 }
 
@@ -46,6 +50,10 @@ pub struct Layout {
     pub programs: Vec<Rule>,
     #[serde(default)]
     pub others: Others,
+    /// With `Others::SortByKind`, chosen sections by kind; 0 means minimise. Kinds that are
+    /// not here go to their usual section.
+    #[serde(default)]
+    pub kinds: BTreeMap<Kind, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +89,7 @@ pub enum Others {
     #[default]
     LeaveAlone,
     Minimise,
+    SortByKind,
 }
 
 impl Rule {
@@ -96,7 +105,16 @@ impl Rule {
 
 impl Layout {
     pub fn new(name: &str, key: char, columns: &[f64], others: Others, programs: Vec<Rule>) -> Self {
-        Layout { name: name.into(), key, columns: columns.to_vec(), programs, others }
+        Layout { name: name.into(), key, columns: columns.to_vec(), programs, others, kinds: BTreeMap::new() }
+    }
+
+    /// Where a kind of program goes when it is not listed by name. `None` means minimise.
+    pub fn section_for_kind(&self, kind: Kind) -> Option<usize> {
+        match self.kinds.get(&kind) {
+            Some(0) => None,
+            Some(&section) => Some(section),
+            None => kind.usual_section(&self.columns),
+        }
     }
 
     /// Splits the screen evenly into `count` sections, keeping every program in one of them.
@@ -107,6 +125,9 @@ impl Layout {
         self.columns[0] = 100.0 - share * (count - 1) as f64;
         for rule in &mut self.programs {
             rule.section = rule.section.min(count);
+        }
+        for section in self.kinds.values_mut() {
+            *section = (*section).min(count);
         }
     }
 
@@ -144,6 +165,7 @@ impl Default for Config {
             keep_pill_visible: false,
             monitor: None,
             gap: 0,
+            auto_update: true,
             layouts: vec![
                 Layout::new(
                     "Focus",
@@ -229,6 +251,9 @@ impl Layout {
             return Err(format!("{name}: a layout can have up to {MAX_PROGRAMS} programs."));
         }
         zones::validate_columns(&self.columns).map_err(|e| format!("{name}: {e}"))?;
+        if self.kinds.values().any(|&section| section > self.columns.len()) {
+            return Err(format!("{name}: a kind of program is in a section that does not exist."));
+        }
         match self.programs.iter().find(|rule| !(1..=self.columns.len()).contains(&rule.section)) {
             Some(rule) => {
                 Err(format!("{name}: {} is in section {}, which does not exist.", rule.name, rule.section))
@@ -278,13 +303,24 @@ pub fn save(path: &Path, config: &Config) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-/// `%APPDATA%\LayoutSwitcher`, unless `LAYOUT_SWITCHER_DIR` says otherwise.
+/// `%APPDATA%\Slot`, unless `SLOT_DIR` says otherwise.
 pub fn folder() -> PathBuf {
-    if let Some(folder) = std::env::var_os("LAYOUT_SWITCHER_DIR") {
+    if let Some(folder) = std::env::var_os("SLOT_DIR") {
         return folder.into();
     }
     let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("LayoutSwitcher")
+    base.join("Slot")
+}
+
+/// Brings settings over from when the program was called Layout Switcher.
+pub fn adopt_old_settings(path: &Path) {
+    let old =
+        path.parent().and_then(Path::parent).map(|base| base.join("LayoutSwitcher").join("settings.json"));
+    let Some(old) = old.filter(|old| old.exists() && !path.exists()) else { return };
+    if let Loaded { config, problem: None, .. } = load(&old) {
+        // If this fails, the program starts with defaults and the old file is still there.
+        let _ = save(path, &config);
+    }
 }
 
 #[cfg(test)]
@@ -292,7 +328,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("layout-switcher-{}-{name}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("slot-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         folder.join("settings.json")
     }
@@ -365,6 +401,38 @@ mod tests {
         assert_eq!(layout.columns, [10.0, 80.0, 10.0]);
         layout.move_divider(2, 50.0);
         assert_eq!(layout.columns, [10.0, 80.0, 10.0]);
+    }
+
+    #[test]
+    fn adopts_old_settings_once() {
+        let base = scratch("adopt");
+        let base = base.parent().unwrap();
+        let (old, new) = (base.join("LayoutSwitcher/settings.json"), base.join("Slot/settings.json"));
+        save(&old, &Config { gap: 12, ..Config::default() }).unwrap();
+        adopt_old_settings(&new);
+        assert_eq!(load(&new).config.gap, 12);
+        save(&old, &Config { gap: 4, ..Config::default() }).unwrap();
+        adopt_old_settings(&new);
+        assert_eq!(load(&new).config.gap, 12);
+    }
+
+    #[test]
+    fn reads_settings_written_before_kinds_existed() {
+        let text = r#"{"layouts":[{"name":"A","key":"Z","columns":[50,50],"others":"minimise"}]}"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        config.validate().unwrap();
+        assert!(config.auto_update && config.layouts[0].kinds.is_empty());
+    }
+
+    #[test]
+    fn chosen_kinds_win_over_the_usual_section() {
+        let mut layout = Config::default().layouts.remove(0);
+        assert_eq!(layout.section_for_kind(Kind::Chat), Some(3));
+        layout.kinds.insert(Kind::Chat, 0);
+        layout.kinds.insert(Kind::Games, 3);
+        assert_eq!(layout.section_for_kind(Kind::Chat), None);
+        layout.set_section_count(2);
+        assert_eq!(layout.section_for_kind(Kind::Games), Some(2));
     }
 
     #[test]

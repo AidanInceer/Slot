@@ -33,24 +33,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, IsChild, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, EN_CHANGE, EN_SETFOCUS,
     ES_AUTOHSCROLL, IDC_ARROW, IDC_HAND, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
-    WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_SYSMENU,
 };
 
 use crate::canvas::{self, gdi_color, Canvas, Fonts};
 use crate::catalogue::{self, Installed};
 use crate::config::{Layout, Others, Rule, When, MAX_LAYOUTS, MAX_PROGRAMS};
 use crate::hotkey::Hotkey;
+use crate::kinds::Kind;
 use crate::menu::{self, Item};
 use crate::scene::{Font, Scene, Tone};
 use crate::view::{self, Action, Model, Page, SettingsView};
 use crate::win::{self, wide};
 use crate::{app, autostart, pill, tray};
 
-const CLASS: &str = "LayoutSwitcherSettings";
-const TITLE: &str = "Command terminal";
+const CLASS: &str = "SlotTerminal";
+const TITLE: &str = "Slot";
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const NAME_BOX: usize = 1;
 const ADD_BOX: usize = 2;
@@ -71,6 +73,8 @@ struct State {
     dragging: Option<usize>,
     /// Listed the first time the add box is used.
     programs: Option<Vec<Installed>>,
+    /// What each row of `model.left_out` would add, in the same order.
+    left_out: Vec<Rule>,
 }
 
 thread_local! {
@@ -106,7 +110,7 @@ pub fn toggle() {
     let hwnd = WINDOW.get();
     // SAFETY: takes no arguments.
     if !hwnd.is_null() && unsafe { GetForegroundWindow() } == hwnd {
-        close();
+        finish();
     } else {
         show();
     }
@@ -135,6 +139,12 @@ fn center() {
     unsafe { SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
+/// Closes the window, then installs an update that was waiting so as not to interrupt.
+fn finish() {
+    close();
+    app::install_update();
+}
+
 pub fn close() {
     let hwnd = WINDOW.replace(null_mut());
     if !hwnd.is_null() {
@@ -144,6 +154,60 @@ pub fn close() {
     if let Some(state) = STATE.take() {
         // SAFETY: the text boxes using it are gone.
         unsafe { DeleteObject(state.brush) };
+    }
+}
+
+pub fn is_open() -> bool {
+    !WINDOW.get().is_null()
+}
+
+pub fn refresh_version() {
+    if is_open() {
+        let version = app::version_line();
+        with(|s| s.model.version = version);
+        update();
+    }
+}
+
+/// Finds programs that are open, or in other layouts, but have no place in this one.
+fn find_left_out() {
+    let open = app::open_programs();
+    with(|s| {
+        let layout = s.model.layout();
+        let mut found: Vec<Rule> = Vec::new();
+        let is_new = |found: &[Rule], exe: &str, target: &str| {
+            !layout.programs.iter().chain(found).any(|rule| rule.matches(exe, target))
+        };
+        for rule in s.model.config.layouts.iter().flat_map(|layout| &layout.programs) {
+            if is_new(&found, &rule.exe, &rule.target) {
+                found.push(rule.clone());
+            }
+        }
+        for program in open {
+            if is_new(&found, &program.exe, &program.target) {
+                // Something that merely happens to be open should not be started every time.
+                let mut rule = Rule::new(&display_name(&program.exe), &program.exe, 1);
+                rule.target = program.target;
+                rule.when = When::PlaceIfOpen;
+                found.push(rule);
+            }
+        }
+        s.model.left_out = found.iter().map(|rule| (rule.name.clone(), Kind::of(&rule.exe))).collect();
+        s.left_out = found;
+    });
+}
+
+fn display_name(exe: &str) -> String {
+    let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe);
+    match stem.to_ascii_lowercase().as_str() {
+        "explorer" => "File Explorer".into(),
+        "code" => "VS Code".into(),
+        "msedge" => "Edge".into(),
+        "windowsterminal" => "Terminal".into(),
+        _ => {
+            let mut letters = stem.chars();
+            letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+        }
     }
 }
 
@@ -210,6 +274,7 @@ fn create() -> bool {
         selected: app::active().unwrap_or(0),
         start_with_windows: autostart::is_enabled(),
         issues: app::issues(),
+        version: app::version_line(),
         config,
         ..Model::default()
     };
@@ -232,6 +297,7 @@ fn create() -> bool {
         scroll: 0.0,
         dragging: None,
         programs: None,
+        left_out: Vec::new(),
     }));
     WINDOW.set(hwnd);
     let hint = wide("Add a program");
@@ -244,6 +310,7 @@ fn create() -> bool {
     follow_theme();
     use_fonts();
     show_name();
+    find_left_out();
     update();
     center();
     true
@@ -456,14 +523,15 @@ fn commit() -> bool {
     let before = app::config();
     let moves_windows = config.gap != before.gap
         || config.monitor != before.monitor
-        || config.layouts.get(selected).map(|l| (&l.columns, &l.programs))
-            != before.layouts.get(selected).map(|l| (&l.columns, &l.programs));
+        || config.layouts.get(selected).map(|l| (&l.columns, &l.programs, l.others, &l.kinds))
+            != before.layouts.get(selected).map(|l| (&l.columns, &l.programs, l.others, &l.kinds));
     let result = config.validate().and_then(|()| app::apply(config));
     let applied = result.is_ok();
     if applied && moves_windows {
         app::rearrange(selected);
     }
     pill::refresh();
+    find_left_out();
     say(result.err());
     applied
 }
@@ -490,6 +558,7 @@ fn select(index: usize) {
         s.model.suggestions.clear();
     });
     show_name();
+    find_left_out();
     update();
 }
 
@@ -527,13 +596,27 @@ fn activate(action: Action) {
             m.layout_mut().programs.remove(rule);
         }),
         Action::Others => {
-            const CHOICES: [Others; 2] = [Others::LeaveAlone, Others::Minimise];
+            const CHOICES: [Others; 3] = [Others::Minimise, Others::SortByKind, Others::LeaveAlone];
             let Some(current) = with(|s| s.model.layout().others) else { return };
             let items = CHOICES.map(|others| Item::new(view::others_label(others), others == current));
             if let Some(chosen) = menu_for(&action, &items) {
                 change(|m| m.layout_mut().others = CHOICES[chosen]);
             }
         }
+        Action::Adopt(index, section) => {
+            let Some(mut rule) = with(|s| s.left_out.get(index).cloned()).flatten() else { return };
+            if with(|s| s.model.layout().programs.len()) >= Some(MAX_PROGRAMS) {
+                say(Some(format!("A layout can have up to {MAX_PROGRAMS} programs.")));
+                return;
+            }
+            rule.section = section;
+            change(|m| m.layout_mut().programs.push(rule));
+        }
+        Action::Kind(kind, section) => change(|m| {
+            m.layout_mut().kinds.insert(kind, section);
+        }),
+        Action::AutoUpdate => change(|m| m.config.auto_update = !m.config.auto_update),
+        Action::CheckForUpdates => app::check_for_updates(),
         Action::Suggestion(index) => add_program(index),
         Action::NewLayout => new_layout(),
         Action::DeleteLayout => delete_layout(),
@@ -747,7 +830,7 @@ pub fn handles_key(message: &MSG) -> bool {
             set_text(add_box, "");
             add_box_changed();
         }
-        VK_ESCAPE => close(),
+        VK_ESCAPE => finish(),
         VK_RETURN if message.hwnd == add_box => {
             add_program(with(|s| s.model.highlighted).unwrap_or(0));
         }
@@ -996,11 +1079,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             drop(old);
             update();
         }
+        // Programs may have opened or closed while another window was in use.
+        WM_ACTIVATE if wparam & 0xFFFF != 0 => {
+            find_left_out();
+            update();
+            // SAFETY: passes the message through unchanged; this gives back the keyboard.
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
         WM_SETTINGCHANGE => {
             follow_theme();
             update();
         }
-        WM_CLOSE => close(),
+        WM_CLOSE => finish(),
         WM_DESTROY => {}
         // SAFETY: passes the message through unchanged.
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },

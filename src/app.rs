@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,28 +24,37 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer,
     TranslateMessage, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MSG, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 use crate::catalogue::{self, Installed};
 use crate::config::{self, Config, Others, Rule, When};
 use crate::hotkey::Hotkey;
+use crate::kinds::Kind;
 use crate::win::{self, wide, Placement, Program};
 use crate::zones::{self, Rect};
-use crate::{autostart, chord, menu, pill, settings_window, tray};
+use crate::{autostart, chord, menu, pill, settings_window, tray, updater};
 
-const CLASS: &str = "LayoutSwitcherMain";
+const CLASS: &str = "SlotMain";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_COMMAND_LINE: u32 = WM_APP + 2;
 const WM_CHORD: u32 = WM_APP + 3;
+const WM_LAUNCH: u32 = WM_APP + 4;
+const WM_UPDATE: u32 = WM_APP + 5;
 const JOB_TIMER: usize = 1;
 const CHORD_TIMER: usize = 2;
+const UPDATE_TIMER: usize = 3;
+const UPDATE_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
+/// Lets a busy sign-in settle before going online.
+const FIRST_UPDATE_MS: u32 = 60 * 1000;
 
 /// Command-line requests, sent to the copy that is already running.
 const COMMAND_PILL: usize = 1;
 const COMMAND_SETTINGS: usize = 2;
 const COMMAND_QUIT: usize = 3;
 const COMMAND_CYCLE: usize = 4;
+/// The first run after an update.
+const COMMAND_UPDATED: usize = 5;
 const COMMAND_LAYOUT: usize = 100;
 
 // In the order of `Config::hotkeys`.
@@ -90,6 +99,15 @@ struct Job {
     task: Task,
 }
 
+#[derive(Default)]
+struct Update {
+    /// Someone pressed the button, so say how it went.
+    asked: bool,
+    status: String,
+    /// Downloaded and waiting for the command terminal to close.
+    ready: Option<PathBuf>,
+}
+
 struct App {
     hwnd: HWND,
     path: PathBuf,
@@ -104,6 +122,7 @@ struct App {
     seen: HashSet<usize>,
     /// The launch shortcut is off while a program that outranks this one has the keyboard.
     launch_paused: bool,
+    update: Update,
     shell_message: u32,
     taskbar_message: u32,
 }
@@ -159,12 +178,27 @@ pub fn run() -> i32 {
         Ok(command) => command,
         Err(()) => return 2,
     };
-    let name = wide("LayoutSwitcher-single-instance");
+    let name = wide("Slot-single-instance");
     // SAFETY: the mutex is held on purpose until the process ends.
-    let already_running = unsafe {
+    let is_running = || unsafe {
         let mutex = CreateMutexW(null(), 0, name.as_ptr());
-        !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
+        let taken = !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
+        if taken {
+            CloseHandle(mutex);
+        }
+        taken
     };
+    let mut already_running = is_running();
+    if command == Some(COMMAND_UPDATED) {
+        // The version being replaced is on its way out.
+        for _ in 0..50 {
+            if !already_running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            already_running = is_running();
+        }
+    }
     if already_running {
         return forward(command.unwrap_or(COMMAND_PILL));
     }
@@ -174,6 +208,8 @@ pub fn run() -> i32 {
     log_crashes();
 
     let path = config::folder().join("settings.json");
+    close_old_program();
+    config::adopt_old_settings(&path);
     let loaded = config::load(&path);
     // SAFETY: the first COM call on this thread; opening programs relies on it.
     unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
@@ -193,6 +229,7 @@ pub fn run() -> i32 {
         jobs: Vec::new(),
         seen: HashSet::new(),
         launch_paused: false,
+        update: Update::default(),
         shell_message,
         taskbar_message,
     }));
@@ -219,6 +256,8 @@ pub fn run() -> i32 {
     if config().keep_pill_visible {
         pill::show(false);
     }
+    // SAFETY: this program's own window.
+    unsafe { SetTimer(hwnd, UPDATE_TIMER, FIRST_UPDATE_MS, None) };
     // On the first run, show the pill so there is something to see.
     if let Some(command) = command.or(loaded.first_run.then_some(COMMAND_PILL)) {
         run_command(command);
@@ -226,11 +265,31 @@ pub fn run() -> i32 {
     message_loop()
 }
 
+/// Before it was called Slot, this program had another window name. Two would fight.
+fn close_old_program() {
+    let class = wide("LayoutSwitcherMain");
+    // SAFETY: the class name is null-terminated; a missing window gives null.
+    unsafe {
+        let old = FindWindowW(class.as_ptr(), null());
+        if !old.is_null() {
+            PostMessageW(old, WM_CLOSE, 0, 0);
+            // Its shortcuts are free once its window has gone.
+            for _ in 0..20 {
+                if !win::window_exists(old) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<usize>, ()> {
     let command = match arguments.next().as_deref() {
         None => None,
         Some("--pill") => Some(COMMAND_PILL),
         Some("--cycle") => Some(COMMAND_CYCLE),
+        Some("--updated") => Some(COMMAND_UPDATED),
         Some("--settings") => Some(COMMAND_SETTINGS),
         Some("--quit") => Some(COMMAND_QUIT),
         Some("--switch") => {
@@ -318,6 +377,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_TIMER if wparam == JOB_TIMER => run_due_jobs(),
         WM_TIMER if wparam == CHORD_TIMER => chord::timed_out(),
         WM_CHORD => switch_to(wparam, true),
+        WM_LAUNCH => start_chord(),
+        WM_TIMER if wparam == UPDATE_TIMER => {
+            // SAFETY: this program's own window. This replaces the shorter first wait.
+            unsafe { SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None) };
+            if config().auto_update {
+                updater::check(hwnd, WM_UPDATE);
+            }
+        }
+        // SAFETY: only `updater::check` posts this message, once for each check.
+        WM_UPDATE => on_update(unsafe { updater::receive(lparam) }),
+        WM_SETTINGCHANGE => tray::refresh_icon(hwnd),
         WM_TRAY => on_tray(hwnd, lparam as u32),
         WM_COMMAND_LINE => run_command(wparam),
         // SAFETY: this program's own window.
@@ -380,6 +450,7 @@ fn run_command(command: usize) {
     match command {
         COMMAND_PILL => pill::show(true),
         COMMAND_CYCLE => cycle(),
+        COMMAND_UPDATED => {}
         COMMAND_SETTINGS => settings_window::show(),
         COMMAND_QUIT => quit(),
         n if n >= COMMAND_LAYOUT => switch_to(n - COMMAND_LAYOUT, true),
@@ -423,6 +494,9 @@ fn register_hotkeys() -> Vec<String> {
         }
         // SAFETY: plain values and this program's own window.
         if unsafe { RegisterHotKey(hwnd, id as i32, modifiers, u32::from(hotkey.key)) } == 0 {
+            if id == HOTKEY_LAUNCH && chord::guard(hwnd, WM_LAUNCH, hotkey) {
+                continue;
+            }
             problems.push(format!("{label}: {hotkey} is already used by another program."));
         }
     }
@@ -430,6 +504,7 @@ fn register_hotkeys() -> Vec<String> {
 }
 
 fn unregister_hotkeys() {
+    chord::stop_guarding();
     let hwnd = main_window();
     for id in HOTKEY_LAUNCH..=HOTKEY_RIGHT {
         // SAFETY: plain values; an id that was never registered is ignored.
@@ -441,10 +516,11 @@ fn start_chord() {
     let config = config();
     let Ok(hotkey) = config.launch_hotkey.parse() else { return };
     let letters = config.layouts.iter().map(|layout| layout.key).collect();
-    if !chord::begin(main_window(), CHORD_TIMER, WM_CHORD, &hotkey, letters) {
-        // The pill takes a letter too.
-        pill::show(true);
+    if chord::begin(main_window(), CHORD_TIMER, WM_CHORD, &hotkey, letters) {
+        return;
     }
+    // The pill takes a letter too.
+    pill::show(true);
 }
 
 /// Windows would not let this program pass on what the launch shortcut types to a program
@@ -454,6 +530,68 @@ fn keyboard_moved_to(hwnd: HWND) {
     if with_app(|app| app.launch_paused) != Some(pause) {
         unregister_hotkeys();
         register_hotkeys();
+    }
+}
+
+// ------------------------------------------------------------------- updates
+
+/// The version, and how the last check went.
+pub(crate) fn version_line() -> String {
+    let status = with_app(|app| app.update.status.clone()).unwrap_or_default();
+    let version = updater::version();
+    if status.is_empty() {
+        format!("Slot {version}")
+    } else {
+        format!("Slot {version}. {status}")
+    }
+}
+
+fn set_update_status(status: &str) {
+    with_app(|app| app.update.status = status.into());
+    settings_window::refresh_version();
+}
+
+/// The button in the command terminal.
+pub(crate) fn check_for_updates() {
+    with_app(|app| app.update.asked = true);
+    set_update_status("Checking...");
+    updater::check(main_window(), WM_UPDATE);
+}
+
+fn on_update(outcome: updater::Outcome) {
+    let asked = with_app(|app| std::mem::take(&mut app.update.asked)).unwrap_or(false);
+    match outcome {
+        updater::Outcome::UpToDate => set_update_status("Up to date."),
+        updater::Outcome::Failed(problem) => {
+            set_update_status("Could not check.");
+            // Being offline now and then is normal, so only mention it if asked.
+            if asked {
+                report(&format!("Could not update: {problem}."));
+            }
+        }
+        updater::Outcome::Ready { version, file } => {
+            with_app(|app| app.update.ready = Some(file));
+            if settings_window::is_open() {
+                set_update_status(&format!("{version} installs when you close this."));
+            } else {
+                install_update();
+            }
+        }
+    }
+}
+
+/// Swaps in a downloaded version and restarts, if there is one.
+pub(crate) fn install_update() {
+    let Some(file) = with_app(|app| app.update.ready.take()).flatten() else { return };
+    let started = updater::install(&file).and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("--updated")
+            .spawn()
+            .map_err(|e| format!("it would not start: {e}"))
+    });
+    match started {
+        Ok(_) => quit(),
+        Err(problem) => report(&format!("Could not update: {problem}.")),
     }
 }
 
@@ -521,6 +659,14 @@ fn open_windows() -> Vec<(HWND, Program)> {
         .collect()
 }
 
+/// Programs with a window open, once each.
+pub(crate) fn open_programs() -> Vec<Program> {
+    let mut found: Vec<Program> = open_windows().into_iter().map(|(_, program)| program).collect();
+    found.sort_by_key(|program| program.exe.to_lowercase());
+    found.dedup_by(|a, b| a.exe.eq_ignore_ascii_case(&b.exe));
+    found
+}
+
 fn rule_for<'a>(rules: &'a [Rule], program: &Program) -> Option<&'a Rule> {
     rules.iter().find(|rule| rule.matches(&program.exe, &program.target))
 }
@@ -557,6 +703,12 @@ pub(crate) fn switch_to(index: usize, open: bool) {
             Some(rule) => add_job(*hwnd, 0, Task::Place(after[rule.section - 1])),
             None if win::monitor_with(*hwnd).map(|m| m.device) != monitor || win::is_full_screen(*hwnd) => {}
             None if layout.others == Others::Minimise => win::minimise(*hwnd),
+            None if layout.others == Others::SortByKind => {
+                match layout.section_for_kind(Kind::of(&program.exe)) {
+                    Some(section) => add_job(*hwnd, 0, Task::Place(after[section - 1])),
+                    None => win::minimise(*hwnd),
+                }
+            }
             None => {
                 if let Some(target) = follow(*hwnd, &before, &after) {
                     add_job(*hwnd, 0, Task::Place(target));
@@ -639,11 +791,17 @@ pub(crate) fn rearrange(index: usize) {
     if after.is_empty() {
         return;
     }
+    let layout = &config.layouts[index];
     with_app(|app| app.jobs.retain(|job| !matches!(job.task, Task::Place(_) | Task::Stack)));
     for (hwnd, program) in open_windows() {
-        match rule_for(&config.layouts[index].programs, &program) {
+        match rule_for(&layout.programs, &program) {
             Some(rule) if rule.when != When::Minimise => {
                 add_job(hwnd, 0, Task::Place(after[rule.section - 1]));
+            }
+            None if layout.others == Others::SortByKind => {
+                if let Some(section) = layout.section_for_kind(Kind::of(&program.exe)) {
+                    add_job(hwnd, 0, Task::Place(after[section - 1]));
+                }
             }
             _ => {}
         }
@@ -777,11 +935,18 @@ fn inspect(job: Job) {
 fn place_new(hwnd: HWND, program: &Program) {
     let config = config();
     let Some(index) = active() else { return };
-    let Some(rule) = rule_for(&config.layouts[index].programs, program) else { return };
-    if rule.when == When::Minimise {
-        return;
-    }
-    if let Some(&target) = zones_for(&config, index).get(rule.section - 1) {
+    let layout = &config.layouts[index];
+    let section = match rule_for(&layout.programs, program) {
+        Some(rule) if rule.when == When::Minimise => return,
+        Some(rule) => rule.section,
+        None if layout.others == Others::SortByKind => {
+            // A window that opens is wanted, so one with no section is left where it is.
+            let Some(section) = layout.section_for_kind(Kind::of(&program.exe)) else { return };
+            section
+        }
+        None => return,
+    };
+    if let Some(&target) = zones_for(&config, index).get(section - 1) {
         add_job(hwnd, 0, Task::Place(target));
         add_job(hwnd, RECHECK_MS, Task::Place(target));
         add_job(null_mut(), 2 * RETRY_MS, Task::Stack);
@@ -816,10 +981,9 @@ fn place(job: Job, target: Rect) {
         }
         Placement::Pending => report(&format!("{} would not take the size of its section.", name())),
         Placement::NotResponding => report(&format!("{} was skipped because it is not responding.", name())),
-        Placement::AccessDenied => report(&format!(
-            "{} runs as administrator, so it can only be moved if Layout Switcher does too.",
-            name()
-        )),
+        Placement::AccessDenied => {
+            report(&format!("{} runs as administrator, so it can only be moved if Slot does too.", name()))
+        }
         Placement::Failed(code) => report(&format!("{} could not be moved: Windows error {code}.", name())),
     }
 }

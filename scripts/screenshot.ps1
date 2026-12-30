@@ -2,10 +2,10 @@
 param([Parameter(Mandatory)] [string] $Exe, [Parameter(Mandatory)] [string] $Folder)
 $ErrorActionPreference = 'Stop'
 
-$env:LAYOUT_SWITCHER_DIR = Join-Path ([IO.Path]::GetTempPath()) 'layout-switcher-shot'
-New-Item -ItemType Directory -Force $env:LAYOUT_SWITCHER_DIR, $Folder | Out-Null
+$env:SLOT_DIR = Join-Path ([IO.Path]::GetTempPath()) 'slot-shot'
+New-Item -ItemType Directory -Force $env:SLOT_DIR, $Folder | Out-Null
 # With a settings file present, this does not count as a first run.
-'{}' | Set-Content (Join-Path $env:LAYOUT_SWITCHER_DIR 'settings.json')
+'{}' | Set-Content (Join-Path $env:SLOT_DIR 'settings.json')
 
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
@@ -29,10 +29,10 @@ function Save-Window([string] $Class, [string] $Name) {
 $app = Start-Process $Exe -ArgumentList '--pill' -PassThru
 try {
     Start-Sleep 3
-    Save-Window 'LayoutSwitcherPill' 'pill'
+    Save-Window 'SlotPill' 'pill'
     Start-Process $Exe -ArgumentList '--settings' -Wait
     Start-Sleep 3
-    Save-Window 'LayoutSwitcherSettings' 'settings'
+    Save-Window 'SlotTerminal' 'terminal'
 } finally {
     Stop-Process $app -Force
 }

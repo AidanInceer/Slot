@@ -27,8 +27,8 @@ mod windows {
     use std::ptr::{null, null_mut};
     use std::time::{Duration, Instant};
 
-    use layout_switcher::config::{self, Config, Layout, Others, Rule};
-    use layout_switcher::zones::{self, Rect};
+    use slot::config::{self, Config, Layout, Others, Rule};
+    use slot::zones::{self, Rect};
     use windows_sys::Win32::Foundation::{FILETIME, HANDLE, HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,8 +38,8 @@ mod windows {
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_LWIN, VK_MENU,
-        VK_SHIFT, VK_SPACE,
+        MapVirtualKeyW, RegisterHotKey, SendInput, SetFocus, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
+        MOD_SHIFT, VK_LWIN, VK_MENU, VK_SHIFT, VK_SPACE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetForegroundWindow,
@@ -86,7 +86,7 @@ mod windows {
 
     fn open_window(title: &str, show: i32) -> HWND {
         unsafe {
-            let class = wide("LayoutSwitcherTestWindow");
+            let class = wide("SlotTestWindow");
             let instance = GetModuleHandleW(null());
             let mut definition: WNDCLASSW = std::mem::zeroed();
             definition.lpfnWndProc = Some(DefWindowProcW);
@@ -129,20 +129,17 @@ mod windows {
 
     impl Running {
         fn start(config: &Config) -> Self {
-            let folder = std::env::temp_dir().join(format!("layout-switcher-e2e-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("slot-e2e-{}", std::process::id()));
             config::save(&folder.join("settings.json"), config).unwrap();
-            let child = Command::new(env!("CARGO_BIN_EXE_LayoutSwitcher"))
-                .env("LAYOUT_SWITCHER_DIR", &folder)
-                .spawn()
-                .unwrap();
-            wait_until("the program to start", || !find("LayoutSwitcherMain").is_null());
+            let child = Command::new(env!("CARGO_BIN_EXE_Slot")).env("SLOT_DIR", &folder).spawn().unwrap();
+            wait_until("the program to start", || !find("SlotMain").is_null());
             Running { child, folder }
         }
 
         fn command(&self, arguments: &[&str]) {
-            let status = Command::new(env!("CARGO_BIN_EXE_LayoutSwitcher"))
+            let status = Command::new(env!("CARGO_BIN_EXE_Slot"))
                 .args(arguments)
-                .env("LAYOUT_SWITCHER_DIR", &self.folder)
+                .env("SLOT_DIR", &self.folder)
                 .status()
                 .unwrap();
             assert!(status.success(), "{arguments:?}");
@@ -228,7 +225,7 @@ mod windows {
     }
 
     fn window_titled(title: &str) -> Option<HWND> {
-        let hwnd = unsafe { FindWindowW(wide("LayoutSwitcherTestWindow").as_ptr(), wide(title).as_ptr()) };
+        let hwnd = unsafe { FindWindowW(wide("SlotTestWindow").as_ptr(), wide(title).as_ptr()) };
         (!hwnd.is_null()).then_some(hwnd)
     }
 
@@ -262,7 +259,7 @@ mod windows {
 
     pub fn arranges_programs() {
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let programs = std::env::temp_dir().join(format!("layout-switcher-programs-{}", std::process::id()));
+        let programs = std::env::temp_dir().join(format!("slot-programs-{}", std::process::id()));
         std::fs::create_dir_all(&programs).unwrap();
         let path = |name: &str| programs.join(format!("{HELPER}{name}.exe"));
         let title = |name: &str| format!("{HELPER}{name}");
@@ -340,7 +337,7 @@ mod windows {
         });
         assert_eq!(text_of(editor), "| |", "choosing a layout must not type anything");
         unsafe { DestroyWindow(GetParent(editor)) };
-        wait_until("the pill to go away again", || find("LayoutSwitcherPill").is_null());
+        wait_until("the pill to go away again", || find("SlotPill").is_null());
 
         println!("second layout");
         app.command(&["--switch", "2"]);
@@ -378,10 +375,10 @@ mod windows {
         assert!(used <= 20, "used {used} ms of CPU while idle");
 
         app.command(&["--settings"]);
-        wait_until("the settings window", || !find("LayoutSwitcherSettings").is_null());
+        wait_until("the settings window", || !find("SlotTerminal").is_null());
         pump_for(Duration::from_millis(500));
         let mut r = RECT::default();
-        unsafe { GetWindowRect(find("LayoutSwitcherSettings"), &mut r) };
+        unsafe { GetWindowRect(find("SlotTerminal"), &mut r) };
         let (across, down) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         let (middle_x, middle_y) = (area.center_x(), area.y + area.h / 2);
         assert!(
@@ -395,6 +392,16 @@ mod windows {
         assert_eq!(app.child.wait().unwrap().code(), Some(0));
         assert!(!app.folder.join("crash.log").exists());
         assert_eq!(config::load(&app.folder.join("settings.json")).config, config);
+
+        println!("Shift+\\ when another program already has it, then X");
+        assert_ne!(unsafe { RegisterHotKey(null_mut(), 1, MOD_SHIFT, u32::from(BACKSLASH)) }, 0);
+        let mut second = Running::start(&config);
+        pump_for(Duration::from_millis(800));
+        press(&[VK_SHIFT, BACKSLASH]);
+        press(&[u16::from(b'X')]);
+        wait_until("both programs to move", || placed("left", zone(1, 1)) && placed("middle", zone(1, 2)));
+        second.command(&["--quit"]);
+        wait_until("the program to exit again", || second.child.try_wait().unwrap().is_some());
 
         for name in ["left", "left2", "middle", "right", "other"] {
             if let Some(hwnd) = window_titled(&title(name)) {

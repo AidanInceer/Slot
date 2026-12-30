@@ -1,6 +1,7 @@
 //! What the pill and the settings window look like, and what can be clicked in them.
 
 use crate::config::{Config, Layout, Others, Rule, When};
+use crate::kinds::Kind;
 use crate::scene::{area, Align, Area, Font, Scene, Tone};
 use crate::zones::MAX_COLUMNS;
 
@@ -28,6 +29,10 @@ pub enum Action {
     Forward(usize),
     Remove(usize),
     Others,
+    /// Puts a program that is not in this layout into a section.
+    Adopt(usize, usize),
+    /// Chooses a kind's section; 0 means minimise.
+    Kind(Kind, usize),
     Suggestion(usize),
     NewLayout,
     DeleteLayout,
@@ -39,6 +44,8 @@ pub enum Action {
     KeepPill,
     Monitor,
     Gap,
+    AutoUpdate,
+    CheckForUpdates,
     CopyIssues,
     ClearIssues,
 }
@@ -49,6 +56,9 @@ pub enum Page {
     Layout,
     General,
 }
+
+/// Most programs shown that are not in the layout.
+pub const MAX_LEFT_OUT: usize = 6;
 
 /// Everything the settings window shows.
 #[derive(Clone, Debug, Default)]
@@ -61,6 +71,10 @@ pub struct Model {
     pub focus: Option<Action>,
     /// Waiting for a key press for this item.
     pub recording: Option<Action>,
+    /// Names of programs that are open, or in other layouts, but not in this one.
+    pub left_out: Vec<(String, Kind)>,
+    /// The version, and how the last check for a new one went.
+    pub version: String,
     pub suggestions: Vec<String>,
     pub highlighted: usize,
     pub message: Option<String>,
@@ -180,6 +194,7 @@ pub const WIDTH: f32 = 560.0;
 const EDGE: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * EDGE;
 const ROW: f32 = 40.0;
+const KIND_ROW: f32 = 32.0;
 const SMALL_BUTTON: f32 = 24.0;
 // Columns of the program list.
 const SECTION_X: f32 = 236.0;
@@ -198,6 +213,7 @@ pub fn others_label(others: Others) -> &'static str {
     match others {
         Others::LeaveAlone => "Leave alone",
         Others::Minimise => "Minimise",
+        Others::SortByKind => "Sort by type",
     }
 }
 
@@ -356,10 +372,32 @@ fn layout_page(mut p: Painter) -> SettingsView {
         y += ROW + 1.0;
         p.rule_line(y);
     }
+    if !p.model.left_out.is_empty() {
+        y += 16.0;
+        p.small(EDGE, y, INNER, "Not in this layout yet. Pick a section to add one.", Align::Left);
+        y += 26.0;
+        p.rule_line(y);
+        let left_out = p.model.left_out.clone();
+        for (i, (name, kind)) in left_out.iter().take(MAX_LEFT_OUT).enumerate() {
+            left_out_row(&mut p, y + 1.0, i, name, *kind, &layout);
+            y += ROW + 1.0;
+            p.rule_line(y);
+        }
+        y += 16.0;
+        p.rule_line(y);
+    }
     p.label(EDGE, y + 1.0, 200.0, ROW, "Everything else", Tone::Muted);
     p.choice(WHEN_X, y + 7.0, WHEN_W, others_label(layout.others), Action::Others);
     y += ROW + 1.0;
     p.rule_line(y);
+
+    if layout.others == Others::SortByKind {
+        for kind in Kind::ALL {
+            kind_row(&mut p, y + 1.0, kind, &layout);
+            y += KIND_ROW + 1.0;
+        }
+        p.rule_line(y);
+    }
 
     let add_box = area(EDGE, y + 11.0, INNER, 20.0);
     y += ROW + 1.0;
@@ -436,19 +474,61 @@ fn draw_screen(p: &mut Painter, screen: Area, layout: &Layout) {
     draw_pill(&mut p.scene, x, screen.bottom() - PILL_HEIGHT - 12.0, &p.model.config, &state, p.measure);
 }
 
+/// Buttons for each section. Returns where the next button would go.
+fn section_buttons(
+    p: &mut Painter,
+    y: f32,
+    sections: usize,
+    chosen: Option<usize>,
+    action: impl Fn(usize) -> Action,
+) -> f32 {
+    let mut x = SECTION_X - 8.0;
+    for section in 1..=sections.min(MAX_COLUMNS) {
+        section_button(p, x, y, &section.to_string(), chosen == Some(section), action(section));
+        x += 26.0;
+    }
+    x
+}
+
+fn section_button(p: &mut Painter, x: f32, y: f32, label: &str, chosen: bool, action: Action) {
+    let at = area(x, y, SMALL_BUTTON, SMALL_BUTTON);
+    p.backing(at, &action, chosen);
+    let (font, tone) = if chosen { (Font::Strong, Tone::Text) } else { (Font::Body, Tone::Muted) };
+    p.scene.text(at, label, font, tone, Align::Center);
+    p.scene.target(at, action);
+}
+
+fn left_out_row(p: &mut Painter, y: f32, i: usize, name: &str, kind: Kind, layout: &Layout) {
+    p.label(EDGE, y, SECTION_X - EDGE - 12.0, ROW, name, Tone::Muted);
+    let button_y = y + (ROW - SMALL_BUTTON) / 2.0;
+    section_buttons(p, button_y, layout.columns.len(), None, |section| Action::Adopt(i, section));
+    let now = match layout.others {
+        Others::LeaveAlone => "Left alone for now".to_string(),
+        Others::Minimise => "Minimised for now".to_string(),
+        Others::SortByKind => match layout.section_for_kind(kind) {
+            Some(section) => format!("In {section}, by type"),
+            None => "Minimised, by type".to_string(),
+        },
+    };
+    p.label(WHEN_X, y, WHEN_W + 40.0, ROW, &now, Tone::Muted);
+}
+
+fn kind_row(p: &mut Painter, y: f32, kind: Kind, layout: &Layout) {
+    p.label(EDGE + 16.0, y, SECTION_X - EDGE - 28.0, KIND_ROW, kind.label(), Tone::Muted);
+    let chosen = layout.section_for_kind(kind);
+    let button_y = y + (KIND_ROW - SMALL_BUTTON) / 2.0;
+    let x = section_buttons(p, button_y, layout.columns.len(), chosen, |section| Action::Kind(kind, section));
+    section_button(p, x, button_y, "\u{2013}", chosen.is_none(), Action::Kind(kind, 0));
+    if chosen.is_none() {
+        p.label(WHEN_X, y, WHEN_W, KIND_ROW, "Minimise", Tone::Muted);
+    }
+}
+
 fn program_row(p: &mut Painter, y: f32, i: usize, rule: &Rule, sections: usize) {
     p.label(EDGE, y, SECTION_X - EDGE - 12.0, ROW, &rule.name, Tone::Text);
     let button_y = y + (ROW - SMALL_BUTTON) / 2.0;
     if rule.when != When::Minimise {
-        for section in 1..=sections.min(MAX_COLUMNS) {
-            let action = Action::Section(i, section);
-            let at = area(SECTION_X - 8.0 + (section - 1) as f32 * 26.0, button_y, 24.0, 24.0);
-            let chosen = rule.section == section;
-            p.backing(at, &action, chosen);
-            let (font, tone) = if chosen { (Font::Strong, Tone::Text) } else { (Font::Body, Tone::Muted) };
-            p.scene.text(at, section.to_string(), font, tone, Align::Center);
-            p.scene.target(at, action);
-        }
+        section_buttons(p, button_y, sections, Some(rule.section), |section| Action::Section(i, section));
     }
     p.choice(WHEN_X, y + 6.0, WHEN_W, when_label(rule.when), Action::When(i));
     let right = WIDTH - EDGE - SMALL_BUTTON + 6.0;
@@ -474,16 +554,23 @@ fn general_page(mut p: Painter) -> SettingsView {
         y += ROW + 1.0;
         p.rule_line(y);
     }
-    for (i, label) in ["Start with Windows", "Keep the pill on screen", "Monitor", "Gap between windows"]
-        .into_iter()
-        .enumerate()
+    for (i, label) in [
+        "Start with Windows",
+        "Update automatically",
+        "Keep the pill on screen",
+        "Monitor",
+        "Gap between windows",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let choice_y = y + 1.0 + (ROW - 28.0) / 2.0;
         p.label(EDGE, y + 1.0, 240.0, ROW, label, Tone::Text);
         match i {
             0 => p.toggle(right, y + 15.0, p.model.start_with_windows, Action::Startup),
-            1 => p.toggle(right, y + 15.0, p.model.config.keep_pill_visible, Action::KeepPill),
-            2 => {
+            1 => p.toggle(right, y + 15.0, p.model.config.auto_update, Action::AutoUpdate),
+            2 => p.toggle(right, y + 15.0, p.model.config.keep_pill_visible, Action::KeepPill),
+            3 => {
                 let monitor = p.model.monitor.clone();
                 p.choice(right - VALUE_W, choice_y, VALUE_W, &monitor, Action::Monitor);
             }
@@ -512,7 +599,12 @@ fn general_page(mut p: Painter) -> SettingsView {
             y += 22.0;
         }
     }
-    p.scene.height = y + 20.0;
+    y += 12.0;
+    let version = p.model.version.clone();
+    p.small(EDGE, y + 2.0, 340.0, &version, Align::Left);
+    let width = (p.measure)("Check for updates", Font::Body).ceil() + 1.0;
+    p.link(right - width, y, "Check for updates", Action::CheckForUpdates);
+    p.scene.height = y + 28.0 + 16.0;
     SettingsView { scene: p.scene, name_box: None, add_box: None, screen: Area::default() }
 }
 
@@ -544,7 +636,15 @@ mod tests {
 
     #[test]
     fn everything_fits_and_nothing_overlaps() {
-        let mut model = Model { suggestions: vec!["Notepad".into(), "Slack".into()], ..Model::default() };
+        let mut model = Model {
+            suggestions: vec!["Notepad".into(), "Slack".into()],
+            left_out: vec![("Spotify".into(), Kind::Music); 9],
+            version: "Slot 0.2.7".into(),
+            ..Model::default()
+        };
+        for layout in &mut model.config.layouts {
+            layout.others = Others::SortByKind;
+        }
         for selected in 0..3 {
             model.selected = selected;
             assert_tidy(&settings(&model, &measure).scene);
@@ -561,6 +661,15 @@ mod tests {
         let at = scene.area_of(&Action::Pick(1)).unwrap();
         assert_eq!(scene.hit(at.x + 5.0, at.y + 5.0), Some(&Action::Pick(1)));
         assert_eq!(scene.hit(at.x + 5.0, -3.0), None);
+    }
+
+    #[test]
+    fn left_out_programs_can_be_placed() {
+        let model =
+            Model { left_out: vec![("Spotify".into(), Kind::Music)], selected: 1, ..Model::default() };
+        let scene = settings(&model, &measure).scene;
+        assert!(scene.area_of(&Action::Adopt(0, 2)).is_some());
+        assert!(scene.area_of(&Action::Adopt(0, 3)).is_none());
     }
 
     #[test]

@@ -7,8 +7,16 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces one that is still being tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SLOT_VERSION: 0.2.${{ github.run_number }}
+
 jobs:
-  windows:
+  test:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -17,15 +25,33 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Test downloading
+        run: cargo test --locked --lib -- --ignored
       - name: End-to-end test
         run: cargo test --locked --release --test end_to_end -- --ignored
       - run: cargo build --locked --release
       - name: Screenshots
         shell: pwsh
-        run: ./scripts/screenshot.ps1 -Exe target/release/LayoutSwitcher.exe -Folder "$PWD/out"
-      - run: copy target\release\LayoutSwitcher.exe out\
+        run: ./scripts/screenshot.ps1 -Exe target/release/Slot.exe -Folder "$PWD/out"
+      - run: copy target\release\Slot.exe out\
       - uses: actions/upload-artifact@v4
         with:
-          name: LayoutSwitcher
+          name: Slot
           path: out
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Slot
+      - name: Publish the tested build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "v$SLOT_VERSION" Slot.exe --target "$GITHUB_SHA" --title "Slot $SLOT_VERSION" --generate-notes

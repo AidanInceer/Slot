@@ -26,11 +26,12 @@ use crate::view::{self, Action};
 use crate::win::{self, wide};
 use crate::{app, settings_window};
 
-const CLASS: &str = "LayoutSwitcherPill";
-const TITLE: &str = "Layout Switcher";
+const CLASS: &str = "SlotPill";
+const TITLE: &str = "Slot";
 /// Space between the pill and the bottom of the work area, at 100% scaling.
 const MARGIN: f32 = 24.0;
-const FLASH_MS: u32 = 1000;
+/// How long it stays up after a shortcut.
+const FLASH_MS: u32 = 2000;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Shown {
@@ -64,9 +65,20 @@ pub fn flash() {
     // Leave it alone if it was opened to be used, or is meant to stay.
     if !app::config().keep_pill_visible && (!was_showing || FLASHING.get()) {
         FLASHING.set(true);
-        // SAFETY: this program's own window. Setting it again starts the time afresh.
-        unsafe { SetTimer(WINDOW.get(), 1, FLASH_MS, None) };
+        start_timer();
     }
+}
+
+/// Puts the pill away if it was only there for a moment.
+pub fn end_flash() {
+    if FLASHING.get() {
+        hide();
+    }
+}
+
+fn start_timer() {
+    // SAFETY: this program's own window. Setting it again starts the time afresh.
+    unsafe { SetTimer(WINDOW.get(), 1, FLASH_MS, None) };
 }
 
 pub fn show(take_keyboard: bool) {
@@ -290,7 +302,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             unsafe { TrackMouseEvent(&mut track) };
             set_hover(action_at(lparam));
         }
-        WM_MOUSELEAVE => set_hover(None),
+        WM_MOUSELEAVE => {
+            set_hover(None);
+            if FLASHING.get() {
+                start_timer();
+            }
+        }
         WM_LBUTTONUP => {
             if let Some(action) = action_at(lparam) {
                 act(&action);
@@ -309,7 +326,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             with_shown(|shown| shown.fonts = fonts);
             refresh();
         }
-        WM_TIMER => hide(),
+        // Do not vanish from under the mouse; leaving starts the time again.
+        WM_TIMER if with_shown(|shown| shown.hover.is_some()) != Some(true) => hide(),
+        WM_TIMER => {}
         WM_SETTINGCHANGE => refresh(),
         // SAFETY: passes the message through unchanged.
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
